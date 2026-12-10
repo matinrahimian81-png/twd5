@@ -28,57 +28,85 @@ jobs:
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
+          $ErrorActionPreference = "Stop"
+
           $Username = "NvDAdmin"
+          $StartTime = Get-Date
 
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD secret is missing."
-          }
+          try {
+            Write-Host "Starting account configuration..."
 
-          $SecurePassword = ConvertTo-SecureString `
-            $env:RDP_PASSWORD -AsPlainText -Force
+            if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "RDP_PASSWORD secret is missing."
+            }
 
-          $User = Get-LocalUser -Name $Username -ErrorAction SilentlyContinue
+            $SecurePassword = ConvertTo-SecureString `
+              $env:RDP_PASSWORD -AsPlainText -Force
 
-          if ($null -eq $User) {
-            New-LocalUser `
+            Write-Host "Checking existing account..."
+
+            $User = Get-LocalUser `
               -Name $Username `
-              -Password $SecurePassword `
-              -Description "RDP Administrator" `
-              -PasswordNeverExpires
-          }
-          else {
-            Set-LocalUser `
-              -Name $Username `
-              -Password $SecurePassword `
-              -PasswordNeverExpires $true
-          }
+              -ErrorAction SilentlyContinue
 
-          $User = Get-LocalUser -Name $Username
+            if ($null -eq $User) {
+              Write-Host "Creating new account..."
 
-          if (-not $User.Enabled) {
-            Enable-LocalUser -Name $Username
-          }
+              New-LocalUser `
+                -Name $Username `
+                -Password $SecurePassword `
+                -Description "RDP Administrator" `
+                -PasswordNeverExpires `
+                -ErrorAction Stop | Out-Null
+            }
+            else {
+              Write-Host "Updating existing account..."
 
-          $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+              Set-LocalUser `
+                -Name $Username `
+                -Password $SecurePassword `
+                -PasswordNeverExpires $true `
+                -ErrorAction Stop
+            }
 
-          $Member = Get-LocalGroupMember `
-            -Group $AdminGroup.Name `
-            -ErrorAction SilentlyContinue |
-            Where-Object { $_.SID -eq $User.SID }
+            Write-Host "Enabling account..."
 
-          if (-not $Member) {
-            Add-LocalGroupMember `
+            Enable-LocalUser -Name $Username -ErrorAction Stop
+
+            Write-Host "Adding account to Administrators..."
+
+            $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+
+            $User = Get-LocalUser -Name $Username
+
+            $IsMember = Get-LocalGroupMember `
               -Group $AdminGroup.Name `
-              -Member $Username
-          }
+              -ErrorAction Stop |
+              Where-Object { $_.SID -eq $User.SID }
 
-          Write-Host "Administrator account successfully configured."
+            if (-not $IsMember) {
+              Add-LocalGroupMember `
+                -Group $AdminGroup.Name `
+                -Member $Username `
+                -ErrorAction Stop
+            }
+
+            Write-Host "Account successfully configured."
+            Write-Host "Elapsed seconds: $((Get-Date) - $StartTime)"
+
+          }
+          catch {
+            Write-Host "ACCOUNT ERROR: $($_.Exception.Message)"
+            throw
+          }
 
       - name: 3. Install Tailscale
         shell: pwsh
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
+          $ErrorActionPreference = "Stop"
+
           if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
             throw "TAILSCALE_AUTHKEY secret is missing."
           }
@@ -89,37 +117,43 @@ jobs:
             "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
             -OutFile $Installer
 
-          Start-Process msiexec.exe `
+          $Process = Start-Process msiexec.exe `
             -ArgumentList "/i `"$Installer`" /quiet /norestart" `
-            -Wait
+            -Wait -PassThru
+
+          if ($Process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installer failed: $($Process.ExitCode)"
+          }
 
           $Tailscale = "C:\Program Files\Tailscale\tailscale.exe"
 
           if (-not (Test-Path $Tailscale)) {
-            throw "Tailscale installation failed."
+            throw "Tailscale executable not found."
           }
 
-          Start-Service Tailscale
+          Start-Service Tailscale -ErrorAction Stop
 
           & $Tailscale up `
             --authkey="$env:TAILSCALE_AUTHKEY" `
             --hostname="github-rdp-server"
 
-          $Ready = $false
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          $IP = $null
 
           for ($i = 1; $i -le 24; $i++) {
             Start-Sleep -Seconds 5
-
             $IP = & $Tailscale ip -4
 
             if ($LASTEXITCODE -eq 0 -and $IP) {
-              $Ready = $true
               break
             }
           }
 
-          if (-not $Ready) {
-            throw "Tailscale connection failed."
+          if (-not $IP) {
+            throw "Tailscale IP unavailable."
           }
 
           Write-Host "RDP SERVER READY"
@@ -130,6 +164,6 @@ jobs:
         shell: pwsh
         run: |
           while ($true) {
-            Write-Host "Server running: $(Get-Date)"
+            Write-Host "Runner active: $(Get-Date)"
             Start-Sleep -Seconds 60
           }
