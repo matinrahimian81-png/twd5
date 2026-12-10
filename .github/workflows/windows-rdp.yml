@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Enable RDP
+      - name: 1. Enable Remote Desktop
         shell: pwsh
         run: |
           Set-ItemProperty `
@@ -23,36 +23,64 @@ jobs:
 
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
 
-      - name: Create Admin Account
+      - name: 2. Create Admin Account
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          if (-not $env:RDP_PASSWORD) {
-            throw "Set RDP_PASSWORD in GitHub Secrets."
+          $Username = "NvDAdmin"
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP_PASSWORD secret is missing."
           }
 
-          $Password = ConvertTo-SecureString `
+          $SecurePassword = ConvertTo-SecureString `
             $env:RDP_PASSWORD -AsPlainText -Force
 
-          if (-not (Get-LocalUser -Name "NvDAdmin" -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name "NvDAdmin" `
-              -Password $Password `
+          $User = Get-LocalUser -Name $Username -ErrorAction SilentlyContinue
+
+          if ($null -eq $User) {
+            New-LocalUser `
+              -Name $Username `
+              -Password $SecurePassword `
+              -Description "RDP Administrator" `
               -PasswordNeverExpires
           }
+          else {
+            Set-LocalUser `
+              -Name $Username `
+              -Password $SecurePassword `
+              -PasswordNeverExpires $true
+          }
 
-          Add-LocalGroupMember `
-            -Group "Administrators" `
-            -Member "NvDAdmin" `
-            -ErrorAction SilentlyContinue
+          $User = Get-LocalUser -Name $Username
 
-      - name: Install and Connect Tailscale
+          if (-not $User.Enabled) {
+            Enable-LocalUser -Name $Username
+          }
+
+          $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+
+          $Member = Get-LocalGroupMember `
+            -Group $AdminGroup.Name `
+            -ErrorAction SilentlyContinue |
+            Where-Object { $_.SID -eq $User.SID }
+
+          if (-not $Member) {
+            Add-LocalGroupMember `
+              -Group $AdminGroup.Name `
+              -Member $Username
+          }
+
+          Write-Host "Administrator account successfully configured."
+
+      - name: 3. Install Tailscale
         shell: pwsh
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          if (-not $env:TAILSCALE_AUTHKEY) {
-            throw "Set TAILSCALE_AUTHKEY in GitHub Secrets."
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
           }
 
           $Installer = "$env:TEMP\tailscale.msi"
@@ -84,7 +112,7 @@ jobs:
 
             $IP = & $Tailscale ip -4
 
-            if ($IP) {
+            if ($LASTEXITCODE -eq 0 -and $IP) {
               $Ready = $true
               break
             }
@@ -95,13 +123,13 @@ jobs:
           }
 
           Write-Host "RDP SERVER READY"
-          Write-Host "IP: $IP"
+          Write-Host "Tailscale IP: $IP"
           Write-Host "Username: NvDAdmin"
 
-      - name: Keep Runner Alive
+      - name: 4. Keep Runner Alive
         shell: pwsh
         run: |
           while ($true) {
-            Write-Host "RDP runner is active: $(Get-Date)"
+            Write-Host "Server running: $(Get-Date)"
             Start-Sleep -Seconds 60
           }
